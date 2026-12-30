@@ -1197,8 +1197,7 @@ mod tests {
     }
 
     /// A queue entry can only ever reach this size if it slipped past
-    /// `valid_props` (e.g. a persisted record from before this cap existed);
-    /// `batch()` must retire it rather than wedge on it forever.
+    /// `valid_props`; `batch()` must retire it rather than wedge on it forever.
     #[test]
     fn one_oversized_event_cannot_block_every_later_event() {
         let dir = tempfile::tempdir().unwrap();
