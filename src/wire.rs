@@ -287,6 +287,19 @@ pub(crate) struct Batch {
     pub install: bool,
     pub probe: bool,
 }
+impl Batch {
+    /// Read back from the body, so a batch persisted by an older version answers too.
+    pub fn install_index(&self) -> Option<usize> {
+        if !self.install {
+            return None;
+        }
+        let body: serde_json::Value = serde_json::from_str(&self.body).ok()?;
+        body.get("e")?
+            .as_array()?
+            .iter()
+            .position(|event| event.get("n").and_then(serde_json::Value::as_str) == Some("install"))
+    }
+}
 
 pub(crate) struct Outcome {
     pub status: u16,

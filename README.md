@@ -37,6 +37,7 @@ otherwise see the [existing-app guide](https://jelto.io/docs/start/existing-app)
 
 Replace `YOUR_PRODUCT_ID` with your product ID (for example `prd_8f3kq2m9x1`) and
 `desktop` with your app slug registered under **Settings → Installation → Apps**.
+Adding, changing or removing the slug in a later release keeps the existing installs.
 The optional third argument overrides the endpoint; `undefined` uses the default.
 
 For an app with existing users, derive the fourth argument for each installation

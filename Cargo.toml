@@ -14,9 +14,14 @@ include = ["/src/**", "/build.rs", "/permissions/**", "/Cargo.toml", "/Cargo.loc
 [features]
 default = ["tauri"]
 tauri = ["dep:tauri", "dep:tauri-plugin"]
-conformance = []
+conformance = ["dep:chrono-tz"]
 
 [dependencies]
+# The device's local calendar day (spec/sdk-conformance.md §3.2). `Local` reads
+# the system zone again after it changes, on every platform this crate supports.
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+# Conformance pins the zone by its IANA name in TZ, which Windows ignores.
+chrono-tz = { version = "0.10", default-features = false, optional = true }
 num-bigint = "0.4"
 num-integer = "0.1"
 num-traits = "0.2"

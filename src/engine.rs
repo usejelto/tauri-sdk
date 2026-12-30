@@ -13,7 +13,7 @@ use tokio::{
 
 type Reply = oneshot::Sender<serde_json::Value>;
 
-/// C3b: the UTC day boundary must be seen on a clock that runs through system sleep, but tokio
+/// C3b, C3c: a day boundary must be seen on a clock that runs through system sleep, but tokio
 /// timers count the monotonic clock, which pauses while the machine sleeps. Capping real waits
 /// makes a woken machine re-read the wall clock within a minute; an early wake finds nothing due.
 const REAL_WAIT_CAP_MS: u64 = 60_000;
@@ -196,6 +196,8 @@ pub(crate) struct Options {
     pub debug: bool,
     pub version: Option<String>,
     pub mock: Option<String>,
+    /// The device zone's offset from UTC, in ms, at an instant in Unix ms.
+    pub utc_offset: fn(i64) -> i64,
 }
 impl Options {
     fn environment(dir: Option<PathBuf>, av: String) -> Self {
@@ -216,10 +218,21 @@ impl Options {
             debug: std::env::var("JELTO_DEBUG").is_ok_and(|s| s == "1"),
             version: harness_client_version(),
             mock: harness_mock(),
+            utc_offset: harness_utc_offset().unwrap_or(local_utc_offset),
         }
     }
 }
-// These three overrides exist only for the conformance harness and tests; a
+/// Zero where the calendar ends (C15b). `Local` re-reads a changed system zone.
+fn local_utc_offset(ms: i64) -> i64 {
+    zone_offset(&chrono::Local, ms)
+}
+fn zone_offset<Z: chrono::TimeZone>(zone: &Z, ms: i64) -> i64 {
+    use chrono::Offset;
+    zone.timestamp_millis_opt(ms).single().map_or(0, |at| {
+        i64::from(at.offset().fix().local_minus_utc()) * 1000
+    })
+}
+// These overrides exist only for the conformance harness and tests; a
 // production build must not let the environment steer the clock, client
 // version string or mock header.
 #[cfg(any(test, feature = "conformance"))]
@@ -228,6 +241,21 @@ fn harness_now() -> Option<BigInt> {
 }
 #[cfg(not(any(test, feature = "conformance")))]
 fn harness_now() -> Option<BigInt> {
+    None
+}
+/// spec/sdk-conformance.md §3.1: under a pinned clock the zone is the one TZ names.
+#[cfg(feature = "conformance")]
+fn harness_utc_offset() -> Option<fn(i64) -> i64> {
+    fn named(ms: i64) -> i64 {
+        std::env::var("TZ")
+            .ok()
+            .and_then(|name| name.parse::<chrono_tz::Tz>().ok())
+            .map_or(0, |zone| zone_offset(&zone, ms))
+    }
+    harness_now().map(|_| named as fn(i64) -> i64)
+}
+#[cfg(not(feature = "conformance"))]
+fn harness_utc_offset() -> Option<fn(i64) -> i64> {
     None
 }
 #[cfg(any(test, feature = "conformance"))]
@@ -277,11 +305,14 @@ struct Worker {
     request: Option<Flight>,
     waiters: Vec<Reply>,
     install_enqueued: bool,
+    /// The queued install was last answered `stopped`; see `more_pending` (C4e).
+    install_held: bool,
 }
 struct Flight {
     task: JoinHandle<Outcome>,
     ids: Vec<String>,
-    install: bool,
+    /// The install's index in the request, which is how `rejected` names it (wire §6).
+    install: Option<usize>,
     probe: bool,
 }
 impl Worker {
@@ -299,6 +330,7 @@ impl Worker {
             request: None,
             waiters: Vec::new(),
             install_enqueued: false,
+            install_held: false,
         }
     }
     fn now(&self) -> BigInt {
@@ -519,12 +551,15 @@ impl Worker {
         self.store.load();
         self.active = true;
         self.install_enqueued = self.store.contains("install");
-        if self.store.state.key != key || self.store.state.app != app {
+        self.install_held = false;
+        if self.store.state.key != key {
             self.store.clear();
         }
         if self.store.state.install_id.is_empty() {
             self.fresh_identity(key, app, origin);
         } else {
+            // The slug labels events; changing it is not a new install (C21b).
+            self.store.state.app = app;
             self.init_flush = Some(self.now() + 2000);
             self.pending = false; // relaunch flush starts at 2 s, still respecting persisted backoff
             self.observe_version();
@@ -535,6 +570,7 @@ impl Worker {
     fn fresh_identity(&mut self, key: String, app: Option<String>, origin: InstallOrigin) {
         let now = self.now();
         self.install_enqueued = false;
+        self.install_held = false;
         self.store.state.key = key;
         self.store.state.app = app;
         self.store.state.install_id = uuid::Uuid::new_v4().to_string();
@@ -572,17 +608,29 @@ impl Worker {
         };
         self.store.observe_version(&self.options.av, event);
     }
-    /// Queues the heartbeat for `now`'s UTC day unless one is already recorded; true when it did.
+    /// Queues a heartbeat when the UTC day or the device's local day is a new one (C3, C3b,
+    /// C3c); true when it did. State written before the local day was kept counts as today's,
+    /// so an SDK update alone sends nothing.
     fn heartbeat(&mut self, now: &BigInt) -> bool {
         let day = now.div_floor(&BigInt::from(DAY)).to_string();
-        if self.store.state.last_heartbeat_day == day {
+        let local_day = (now + self.utc_offset(now))
+            .div_floor(&BigInt::from(DAY))
+            .to_string();
+        let state = &mut self.store.state;
+        let known = std::mem::replace(&mut state.last_heartbeat_local_day, local_day);
+        if state.last_heartbeat_day == day
+            && (known.is_empty() || known == state.last_heartbeat_local_day)
+        {
             return false;
         }
-        self.store.state.last_heartbeat_day = day;
+        state.last_heartbeat_day = day;
         self.store
             .append(self.event("heartbeat", now, Props::new(), true));
         self.store.checkpoint();
         true
+    }
+    fn utc_offset(&self, now: &BigInt) -> i64 {
+        now.to_i64().map_or(0, self.options.utc_offset)
     }
     fn track(&mut self, name: &str, props: Props) {
         if !grammar(name, 1, 64, "_:.-") {
@@ -649,7 +697,7 @@ impl Worker {
         if !self.active {
             return;
         }
-        // C3b: a running SDK sends each new UTC day's heartbeat without another init, or an
+        // C3b, C3c: a running SDK sends each new day's heartbeat without another init, or an
         // app left open across midnight counts only on the days it was launched. Sent like
         // the install, so a pending two-second initial flush still carries it (C7).
         if self.heartbeat(now) && self.init_flush.is_none() {
@@ -751,7 +799,7 @@ impl Worker {
                         self.options.debug,
                     )),
                     ids: batch.ids.clone(),
-                    install: batch.install,
+                    install: batch.install_index(),
                     probe: batch.probe,
                 });
             }
@@ -764,12 +812,14 @@ impl Worker {
         if self.store.transition_pending {
             return Duration::from_secs(1);
         }
+        let offset = self.utc_offset(now);
         let mut candidates = vec![
             self.init_flush.clone(),
             self.track_flush.clone(),
             whole(&self.store.state.backoff_next_at),
             whole(&self.store.state.stop_until),
             Some((now.div_floor(&BigInt::from(DAY)) + 1) * DAY),
+            Some(((now + offset).div_floor(&BigInt::from(DAY)) + 1) * DAY - offset),
         ];
         if !self.store.state.install_claimed {
             candidates.push(whole(&self.store.state.install_due_at));
@@ -864,14 +914,28 @@ impl Worker {
             );
         } else {
             self.store.state.retry = None;
-            if !batch.probe {
-                self.store.remove(&batch.ids);
+            let accepted = outcome.status == 202;
+            let mut settled = batch.ids;
+            if batch.probe {
+                settled.clear();
+                self.install_held = accepted && rejected_stopped(&outcome.body, 0);
+            } else if let Some(i) = batch.install {
+                // Nothing was stored, and the same event is accepted once the stop ends
+                // (wire §6, C4e).
+                self.install_held = accepted && rejected_stopped(&outcome.body, i);
+                if self.install_held && i < settled.len() {
+                    settled.remove(i);
+                    log(
+                        self.options.debug,
+                        "install kept: the server is stopped (spec/wire-v1.md §6)",
+                    );
+                } else if accepted {
+                    self.store.state.install_claimed = true;
+                }
             }
+            self.store.remove(&settled);
             self.store.state.backoff_step_ms = 0;
             self.store.state.backoff_next_at.clear();
-            if outcome.status == 202 && batch.install {
-                self.store.state.install_claimed = true;
-            }
             if batch.probe {
                 self.store.state.stop_probe_due = false;
             }
@@ -890,9 +954,16 @@ impl Worker {
                     ),
                 );
             }
-            self.pending = !self.store.queue.is_empty();
+            self.pending = self.more_pending();
         }
         self.store.checkpoint();
+    }
+    /// Whether the queue holds something that may be sent now. An install the server just
+    /// answered `stopped` does not ask for a request of its own: it waits for the probe, or
+    /// for a batch something else causes (C4e).
+    fn more_pending(&self) -> bool {
+        let held = usize::from(self.install_held && self.store.contains("install"));
+        self.store.queue.len() > held
     }
     fn apply_response(&mut self, body: &serde_json::Value, now: &BigInt, probe: bool) {
         if let Some(rejected) = body.get("rejected").and_then(serde_json::Value::as_array) {
@@ -953,6 +1024,18 @@ impl Worker {
     }
 }
 
+/// Whether a 202 rejected the event at `i` as `stopped`, the one reason a later resend can fix.
+fn rejected_stopped(body: &serde_json::Value, i: usize) -> bool {
+    body.get("rejected")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|rejected| {
+            rejected.iter().any(|item| {
+                item.get("i").and_then(serde_json::Value::as_u64) == Some(i as u64)
+                    && item.get("reason").and_then(serde_json::Value::as_str) == Some("stopped")
+            })
+        })
+}
+
 #[cfg(test)]
 pub(crate) fn test_engine(options: Options) -> Jelto {
     Jelto::start(options)
@@ -973,6 +1056,7 @@ mod tests {
             debug: false,
             version: None,
             mock: None,
+            utc_offset: |_| 0,
         });
         worker.initialize("prd_conform001".into(), None, None, InstallOrigin::Unknown);
         worker.store.queue.clear();
@@ -1060,6 +1144,7 @@ mod tests {
             debug: false,
             version: None,
             mock: None,
+            utc_offset: |_| 0,
         });
         worker.initialize("prd_conform001".into(), None, None, InstallOrigin::Unknown);
         worker.store.state.install_claimed = true;
@@ -1103,6 +1188,7 @@ mod tests {
             debug: false,
             version: None,
             mock: None,
+            utc_offset: |_| 0,
         });
         worker.initialize("prd_conform001".into(), None, None, InstallOrigin::Unknown);
         worker.store.queue.clear();
@@ -1204,6 +1290,25 @@ mod tests {
         assert!(!valid_endpoint(""));
     }
 
+    /// The shipped path, not the pinned one. Windows has no TZ, so its zone cannot be set here.
+    #[cfg(unix)]
+    #[test]
+    fn the_device_offset_follows_the_zone_and_the_instant() {
+        let saved = std::env::var_os("TZ");
+        std::env::set_var("TZ", "America/Los_Angeles");
+        // The zone is cached for a second, so each read here is on a fresh thread.
+        let read = |ms: i64| std::thread::spawn(move || local_utc_offset(ms)).join();
+        let winter = read(1_793_671_200_000).unwrap();
+        let summer = read(1_788_134_400_000).unwrap();
+        let beyond = read(i64::MAX).unwrap();
+        match saved {
+            Some(zone) => std::env::set_var("TZ", zone),
+            None => std::env::remove_var("TZ"),
+        }
+        assert_eq!((winter, summer), (-28_800_000, -25_200_000));
+        assert_eq!(beyond, 0, "past the end of the calendar");
+    }
+
     #[tokio::test]
     async fn real_clock_waits_reread_the_wall_clock_within_a_minute() {
         let dir = tempfile::tempdir().unwrap();
@@ -1215,6 +1320,7 @@ mod tests {
             debug: false,
             version: None,
             mock: None,
+            utc_offset: |_| 0,
         });
         worker.initialize("prd_conform001".into(), None, None, InstallOrigin::Unknown);
         worker.init_flush = None;

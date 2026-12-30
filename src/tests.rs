@@ -226,6 +226,20 @@ fn versioned_engine(dir: &Path, endpoint: &str, pin: &str, version: &str) -> Jel
         debug: false,
         version: None,
         mock: None,
+        utc_offset: |_| 0,
+    })
+}
+
+fn zoned_engine(dir: &Path, endpoint: &str, pin: i64, utc_offset: fn(i64) -> i64) -> Jelto {
+    test_engine(Options {
+        dir: Some(dir.into()),
+        av: "2.3.4".into(),
+        now: Some(pin.into()),
+        endpoint: endpoint.into(),
+        debug: false,
+        version: None,
+        mock: None,
+        utc_offset,
     })
 }
 
@@ -753,6 +767,220 @@ async fn a_running_engine_sends_the_new_utc_days_heartbeat_without_exit() {
     sdk.disable().await;
 }
 
+const HOUR: i64 = 3_600_000;
+/// Monday 2026-11-02, 18:00 in Los Angeles; already Tuesday in UTC.
+const MONDAY_EVENING: i64 = 1_793_671_200_000;
+
+fn los_angeles(_: i64) -> i64 {
+    -8 * HOUR
+}
+
+fn sent(server: &Server, name: &str) -> Vec<Value> {
+    server
+        .bodies()
+        .into_iter()
+        .flat_map(|body| body["e"].as_array().unwrap().clone())
+        .filter(|event| event["n"] == name)
+        .collect()
+}
+
+#[tokio::test]
+async fn evening_use_does_not_silence_the_next_local_day() {
+    let server = Server::new(vec![]).await;
+    let dir = tempfile::tempdir().unwrap();
+    for (hours, heartbeats) in [(0, 1), (15, 2), (21, 2), (22, 3)] {
+        let at = MONDAY_EVENING + hours * HOUR;
+        let sdk = zoned_engine(dir.path(), &server.endpoint, at, los_angeles);
+        sdk.init(KEY, None, None).await;
+        sdk.advance(3000).await;
+        sdk.stop().await;
+        assert_eq!(sent(&server, "heartbeat").len(), heartbeats, "+{hours} h");
+    }
+}
+
+#[tokio::test]
+async fn a_running_engine_sends_at_the_local_midnight_and_sees_a_changed_zone() {
+    use std::sync::atomic::{AtomicI64, Ordering};
+    static OFFSET: AtomicI64 = AtomicI64::new(-8 * HOUR);
+    let server = Server::new(vec![]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let sdk = zoned_engine(dir.path(), &server.endpoint, MONDAY_EVENING, |_| {
+        OFFSET.load(Ordering::SeqCst)
+    });
+    sdk.init(KEY, None, None).await;
+    sdk.advance(3000).await;
+    sdk.advance(5 * HOUR as u64).await;
+    assert_eq!(sent(&server, "heartbeat").len(), 1, "23:00 local");
+    sdk.advance(HOUR as u64).await;
+    assert_eq!(sent(&server, "heartbeat").len(), 2, "00:00 local");
+    OFFSET.store(-10 * HOUR, Ordering::SeqCst);
+    sdk.advance(1000).await;
+    assert_eq!(sent(&server, "heartbeat").len(), 3, "back on Monday");
+    sdk.advance(1000).await;
+    assert_eq!(sent(&server, "heartbeat").len(), 3);
+    sdk.disable().await;
+}
+
+#[tokio::test]
+async fn state_without_a_local_day_sends_no_extra_heartbeat() {
+    let server = Server::new(vec![]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let saved = json!({
+        "key": KEY,
+        "install_id": "11111111-1111-4111-8111-111111111111",
+        "install_claimed": true,
+        "last_app_version": "2.3.4",
+        "last_heartbeat_day": "20760",
+    });
+    std::fs::write(dir.path().join("state.jsonl"), format!("{saved}\n")).unwrap();
+    // 09:00 on Tuesday, the UTC day the old version already reported.
+    let at = MONDAY_EVENING + 15 * HOUR;
+    let sdk = zoned_engine(dir.path(), &server.endpoint, at, los_angeles);
+    sdk.init(KEY, None, None).await;
+    sdk.advance(3000).await;
+    assert_eq!(
+        sdk.install_id().await,
+        "11111111-1111-4111-8111-111111111111"
+    );
+    assert!(server.bodies().is_empty());
+    assert_eq!(
+        sdk.export_state().await["last_heartbeat_local_day"],
+        "20760"
+    );
+    sdk.advance(7 * HOUR as u64).await;
+    assert_eq!(sent(&server, "heartbeat").len(), 1, "the UTC midnight");
+    sdk.advance(8 * HOUR as u64).await;
+    assert_eq!(sent(&server, "heartbeat").len(), 2, "the local midnight");
+    sdk.disable().await;
+}
+
+#[tokio::test]
+async fn a_stopped_install_is_not_claimed_and_is_sent_again_after_the_stop() {
+    let stopped = r#"{"rejected":[{"i":0,"reason":"stopped"},{"i":1,"reason":"stopped"}],"stop":{"scope":"app","until":3600}}"#;
+    let server = Server::new(vec![(202, "", stopped, 0)]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let sdk = engine(dir.path(), &server.endpoint, "0");
+    sdk.init(KEY, None, None).await;
+    sdk.advance(3000).await;
+    let state = sdk.export_state().await;
+    assert_eq!(state["install_claimed"], false);
+    let queued = state["queue"]["events"].as_array().unwrap();
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0]["n"], "install");
+    sdk.advance(HOUR as u64).await;
+    let bodies = server.bodies();
+    assert_eq!(bodies.len(), 3);
+    assert_eq!(bodies[1]["e"].as_array().unwrap().len(), 1);
+    assert_eq!(bodies[1]["e"][0]["n"], "heartbeat");
+    let installs = sent(&server, "install");
+    assert_eq!(installs.len(), 2);
+    assert_eq!(installs[0], installs[1], "the same event");
+    let state = sdk.export_state().await;
+    assert_eq!(state["install_claimed"], true);
+    assert_eq!(state["queue"]["bytes"], 0);
+    sdk.disable().await;
+}
+
+#[tokio::test]
+async fn a_stopped_answer_without_a_stop_to_wait_for_never_becomes_a_loop() {
+    // A suspended account names no stop; a fast device clock sees every stop as past.
+    let suspended = r#"{"rejected":[{"i":0,"reason":"stopped"},{"i":1,"reason":"stopped"}]}"#;
+    let past = r#"{"rejected":[{"i":0,"reason":"stopped"},{"i":1,"reason":"stopped"}],"stop":{"scope":"app","until":0}}"#;
+    let server = Server::new(vec![
+        (202, "", suspended, 0),
+        (202, "", past, 0),
+        (202, "", past, 0),
+    ])
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let sdk = engine(dir.path(), &server.endpoint, "0");
+    sdk.init(KEY, None, None).await;
+    sdk.advance(3000).await;
+    sdk.advance(HOUR as u64).await;
+    assert_eq!(server.bodies().len(), 1);
+    sdk.track("x", None).await;
+    sdk.advance(5000).await;
+    sdk.advance(HOUR as u64).await;
+    let names: Vec<Vec<String>> = server
+        .bodies()
+        .iter()
+        .map(|body| {
+            let events = body["e"].as_array().unwrap();
+            events
+                .iter()
+                .map(|e| e["n"].as_str().unwrap().into())
+                .collect()
+        })
+        .collect();
+    assert_eq!(
+        names,
+        [
+            vec!["heartbeat", "install"],
+            vec!["install", "x"],
+            vec!["heartbeat"]
+        ]
+    );
+    assert_eq!(sdk.export_state().await["install_claimed"], false);
+    sdk.track("y", None).await;
+    sdk.advance(5000).await;
+    assert_eq!(sent(&server, "install").len(), 3);
+    assert_eq!(sdk.export_state().await["install_claimed"], true);
+    assert_eq!(sdk.export_state().await["queue"]["bytes"], 0);
+    sdk.disable().await;
+}
+
+#[tokio::test]
+async fn only_stopped_and_only_on_the_install_itself_withholds_the_claim() {
+    for body in [
+        r#"{"rejected":[{"i":1,"reason":"invalid_field","field":"props"}]}"#,
+        r#"{"rejected":[{"i":1,"reason":"a_reason_from_the_future"}]}"#,
+        r#"{"rejected":[{"i":0,"reason":"stopped"}]}"#,
+        "not json",
+    ] {
+        let server = Server::new(vec![(202, "", body, 0)]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let sdk = engine(dir.path(), &server.endpoint, "0");
+        sdk.init(KEY, None, None).await;
+        sdk.advance(3000).await;
+        let state = sdk.export_state().await;
+        assert_eq!(state["install_claimed"], true, "{body}");
+        assert_eq!(state["queue"]["bytes"], 0, "{body}");
+        sdk.disable().await;
+    }
+}
+
+#[tokio::test]
+async fn adding_changing_or_removing_the_app_slug_keeps_the_install() {
+    let server = Server::new(vec![]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut ids = std::collections::BTreeSet::new();
+    for (day, slug) in [None, Some("mac"), Some("desktop"), None]
+        .into_iter()
+        .enumerate()
+    {
+        let pin = (day as u64 * DAY).to_string();
+        let sdk = engine(dir.path(), &server.endpoint, &pin);
+        sdk.init(KEY, slug, None).await;
+        sdk.track("used", None).await;
+        sdk.advance(3000).await;
+        ids.insert(sdk.install_id().await);
+        sdk.stop().await;
+    }
+    assert_eq!(ids.len(), 1);
+    assert_eq!(sent(&server, "install").len(), 1);
+    for name in ["heartbeat", "used"] {
+        let slugs: Vec<Option<String>> = sent(&server, name)
+            .iter()
+            .map(|e| e.get("a").and_then(Value::as_str).map(Into::into))
+            .collect();
+        assert_eq!(
+            slugs,
+            [None, Some("mac".into()), Some("desktop".into()), None],
+            "{name}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn invalid_endpoints_leave_the_sdk_inactive_with_no_request_ever_sent() {
     let server = Server::new(vec![]).await;
@@ -780,6 +1008,7 @@ async fn invalid_endpoints_leave_the_sdk_inactive_with_no_request_ever_sent() {
         debug: false,
         version: None,
         mock: None,
+        utc_offset: |_| 0,
     });
     sdk.init(KEY, None, None).await;
     assert_eq!(sdk.install_id().await, "");
@@ -810,6 +1039,7 @@ async fn mock_header_containing_a_newline_is_omitted_but_delivery_still_succeeds
         debug: false,
         version: None,
         mock: Some("bad\nvalue".into()),
+        utc_offset: |_| 0,
     });
     sdk.init(KEY, None, None).await;
     sdk.advance(2001).await;

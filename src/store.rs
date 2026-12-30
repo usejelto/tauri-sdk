@@ -14,6 +14,8 @@ pub(crate) struct State {
     pub app: Option<String>,
     pub install_id: String,
     pub last_heartbeat_day: String,
+    /// Device-local day (C3c); empty in state written before the key existed.
+    pub last_heartbeat_local_day: String,
     pub last_app_version: String,
     pub install_claimed: bool,
     /// None is legacy unknown, never upgraded using a later host hint.
@@ -38,6 +40,7 @@ impl State {
                 &self.backoff_next_at,
                 &self.stop_until,
                 &self.last_heartbeat_day,
+                &self.last_heartbeat_local_day,
             ]
             .iter()
             .all(|s| s.is_empty() || whole(s).is_some())
