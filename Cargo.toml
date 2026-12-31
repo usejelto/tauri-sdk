@@ -14,14 +14,13 @@ include = ["/src/**", "/build.rs", "/permissions/**", "/Cargo.toml", "/Cargo.loc
 [features]
 default = ["tauri"]
 tauri = ["dep:tauri", "dep:tauri-plugin"]
-conformance = ["dep:chrono-tz"]
+conformance = []
 
 [dependencies]
-# The device's local calendar day (spec/sdk-conformance.md §3.2). `Local` reads
-# the system zone again after it changes, on every platform this crate supports.
-chrono = { version = "0.4", default-features = false, features = ["clock"] }
-# Conformance pins the zone by its IANA name in TZ, which Windows ignores.
-chrono-tz = { version = "0.10", default-features = false, optional = true }
+# The device's local calendar day (spec/sdk-conformance.md §3.2). jiff reads the
+# system zone again within minutes of a change, and bundles the IANA database
+# only on Windows, which has none.
+jiff = { version = "1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo", "tzdb-concatenated", "tzdb-bundle-platform"] }
 num-bigint = "0.4"
 num-integer = "0.1"
 num-traits = "0.2"

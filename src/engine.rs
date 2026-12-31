@@ -222,15 +222,14 @@ impl Options {
         }
     }
 }
-/// Zero where the calendar ends (C15b). `Local` re-reads a changed system zone.
+/// `system` re-reads a changed system zone within minutes.
 fn local_utc_offset(ms: i64) -> i64 {
-    zone_offset(&chrono::Local, ms)
+    zone_offset(&jiff::tz::TimeZone::system(), ms)
 }
-fn zone_offset<Z: chrono::TimeZone>(zone: &Z, ms: i64) -> i64 {
-    use chrono::Offset;
-    zone.timestamp_millis_opt(ms).single().map_or(0, |at| {
-        i64::from(at.offset().fix().local_minus_utc()) * 1000
-    })
+/// Zero where the calendar ends (C15b).
+fn zone_offset(zone: &jiff::tz::TimeZone, ms: i64) -> i64 {
+    jiff::Timestamp::from_millisecond(ms)
+        .map_or(0, |at| i64::from(zone.to_offset(at).seconds()) * 1000)
 }
 // These overrides exist only for the conformance harness and tests; a
 // production build must not let the environment steer the clock, client
@@ -249,7 +248,7 @@ fn harness_utc_offset() -> Option<fn(i64) -> i64> {
     fn named(ms: i64) -> i64 {
         std::env::var("TZ")
             .ok()
-            .and_then(|name| name.parse::<chrono_tz::Tz>().ok())
+            .and_then(|name| jiff::tz::TimeZone::get(&name).ok())
             .map_or(0, |zone| zone_offset(&zone, ms))
     }
     harness_now().map(|_| named as fn(i64) -> i64)
