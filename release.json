@@ -2,8 +2,8 @@
   "component": "tauri",
   "repository": "usejelto/tauri-sdk",
   "contracts": {
-    "version": "0.1.9",
-    "url": "https://github.com/usejelto/contracts/releases/download/v0.1.9/jelto-contracts-0.1.9.zip",
-    "sha256": "c85b09733abc26ea4aae47edc0aa55de9eb77fe373400b2259bcdd8d91c3f1c0"
+    "version": "0.1.11",
+    "url": "https://github.com/usejelto/contracts/releases/download/v0.1.11/jelto-contracts-0.1.11.zip",
+    "sha256": "184d8a096726aa2c73aefa815811c021a7fae72f8f44868b3cfd51e5442195ee"
   }
 }
